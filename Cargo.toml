@@ -1,6 +1,6 @@
 [package]
 name = "serde-xml-fast"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
 authors = ["Joseph R Quinn <423821+quinnjr@users.noreply.github.com>"]
 license = "MIT OR Apache-2.0"
@@ -17,7 +17,7 @@ name = "serde_xml"
 path = "src/lib.rs"
 
 [dependencies]
-serde = { version = "1.0", features = ["derive"] }
+serde = "1.0"
 memchr = "2.7"
 itoa = "1.0"
 ryu = "1.0"
@@ -25,7 +25,6 @@ ryu = "1.0"
 [dev-dependencies]
 serde = { version = "1.0", features = ["derive"] }
 criterion = { version = "0.8.0", features = ["html_reports"] }
-serde_json = "1.0"
 
 [[bench]]
 name = "xml_benchmark"

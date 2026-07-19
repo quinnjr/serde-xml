@@ -31,7 +31,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-serde-xml-fast = "1.0"
+serde-xml-fast = "2.0"
 serde = { version = "1.0", features = ["derive"] }
 ```
 
@@ -242,6 +242,13 @@ let config: Config = from_str(xml).unwrap();
 assert_eq!(config.value, None);
 ```
 
+### Whitespace Handling
+
+When deserializing, leading and trailing whitespace in element text content is
+trimmed, and whitespace-only text nodes are ignored. For example,
+`<name> Alice </name>` deserializes as `"Alice"`, and indentation between
+elements in pretty-printed XML does not produce text content.
+
 ### Automatic Escaping
 
 Special characters are automatically escaped in both content and attributes:
@@ -263,7 +270,7 @@ let elem = Element {
 };
 let xml = to_string(&elem).unwrap();
 // Attributes: title="Hello &quot;World&quot; &amp; &lt;Friends&gt;"
-// Content: <content>&lt;script&gt;alert('xss')&lt;/script&gt;</content>
+// Content: <content>&lt;script&gt;alert(&apos;xss&apos;)&lt;/script&gt;</content>
 ```
 
 ## Low-Level API

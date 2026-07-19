@@ -7,9 +7,12 @@
 //! - Full Serde compatibility for serialization and deserialization
 //! - Zero-copy parsing where possible
 //! - Fast XML tokenization using SIMD-accelerated string searching
-//! - Support for attributes, namespaces, CDATA, comments, and processing instructions
+//! - Support for attributes, CDATA, comments, and processing instructions
+//!   (namespace-prefixed names like `ns:tag` are passed through verbatim, without
+//!   namespace resolution)
 //! - Comprehensive error reporting with line/column positions
-//! - No unsafe code in the public API
+//! - No `unsafe` in public function signatures; limited internal `unsafe` confined
+//!   to UTF-8-safe string splitting
 //!
 //! ## Quick Start
 //!
@@ -275,11 +278,13 @@ mod tests {
     #[test]
     fn test_error_reporting() {
         // Test mismatched tags error
-        #[allow(dead_code)]
         #[derive(Debug, Deserialize)]
         struct Item {
             name: String,
         }
+
+        let ok: Item = from_str("<Item><name>test</name></Item>").unwrap();
+        assert_eq!(ok.name, "test");
 
         let result: Result<Item> = from_str("<Item><name>test</wrong></Item>");
         assert!(result.is_err());

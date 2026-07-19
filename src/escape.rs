@@ -3,7 +3,39 @@
 //! This module provides fast, allocation-minimizing functions for escaping
 //! and unescaping XML special characters.
 
-use memchr::memchr;
+use memchr::{memchr, memchr2, memchr3};
+
+/// Finds the first XML special character (`<`, `>`, `&`, `"`, `'`) using
+/// memchr's SIMD-accelerated search (a 3-byte scan for `< > &` combined with
+/// a 2-byte scan for `" '`).
+///
+/// Shared by the in-memory escapers here and `XmlWriter`'s streaming escaper.
+#[inline(always)]
+pub(crate) fn find_special(bytes: &[u8]) -> Option<usize> {
+    match (memchr3(b'<', b'>', b'&', bytes), memchr2(b'"', b'\'', bytes)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Returns the XML entity for one of the special bytes reported by
+/// [`find_special`].
+///
+/// # Panics
+///
+/// Panics if `b` is not one of `< > & " '`; callers must only pass bytes
+/// located by [`find_special`].
+#[inline(always)]
+pub(crate) fn entity_for(b: u8) -> &'static str {
+    match b {
+        b'<' => "&lt;",
+        b'>' => "&gt;",
+        b'&' => "&amp;",
+        b'"' => "&quot;",
+        b'\'' => "&apos;",
+        _ => unreachable!("find_special only returns special characters"),
+    }
+}
 
 /// Escapes XML special characters in a string.
 ///
@@ -12,10 +44,8 @@ use memchr::memchr;
 pub fn escape(s: &str) -> std::borrow::Cow<'_, str> {
     let bytes = s.as_bytes();
 
-    // Fast path: scan for any character needing escape
-    let needs_escape = bytes.iter().any(|&b| matches!(b, b'<' | b'>' | b'&' | b'"' | b'\''));
-
-    if !needs_escape {
+    // Fast path: scan for any character needing escape using memchr
+    if find_special(bytes).is_none() {
         return std::borrow::Cow::Borrowed(s);
     }
 
@@ -30,20 +60,14 @@ pub fn escape_to(s: &str, out: &mut String) {
     escape_to_inner(s.as_bytes(), out);
 }
 
-/// Internal escape implementation - simple byte-by-byte with batching.
+/// Internal escape implementation - memchr-accelerated span copying.
 #[inline(always)]
 fn escape_to_inner(bytes: &[u8], out: &mut String) {
     let mut start = 0;
 
-    for (i, &byte) in bytes.iter().enumerate() {
-        let escaped = match byte {
-            b'<' => "&lt;",
-            b'>' => "&gt;",
-            b'&' => "&amp;",
-            b'"' => "&quot;",
-            b'\'' => "&apos;",
-            _ => continue,
-        };
+    while let Some(offset) = find_special(&bytes[start..]) {
+        let i = start + offset;
+        let escaped = entity_for(bytes[i]);
 
         // Batch append non-escaped bytes
         if start < i {
@@ -58,12 +82,6 @@ fn escape_to_inner(bytes: &[u8], out: &mut String) {
     if start < bytes.len() {
         out.push_str(unsafe { std::str::from_utf8_unchecked(&bytes[start..]) });
     }
-}
-
-/// Escapes XML special characters for attribute values.
-#[inline]
-pub fn escape_attr(s: &str) -> std::borrow::Cow<'_, str> {
-    escape(s)
 }
 
 /// Unescapes XML entities in a string.
@@ -106,26 +124,6 @@ impl std::fmt::Display for UnescapeError {
 }
 
 impl std::error::Error for UnescapeError {}
-
-/// Unescapes XML entities and appends to the given string.
-#[inline]
-pub fn unescape_to(s: &str, out: &mut String) -> Result<(), UnescapeError> {
-    let bytes = s.as_bytes();
-    match memchr(b'&', bytes) {
-        None => {
-            out.push_str(s);
-            Ok(())
-        }
-        Some(first_amp) => {
-            if first_amp > 0 {
-                out.push_str(unsafe {
-                    std::str::from_utf8_unchecked(&bytes[..first_amp])
-                });
-            }
-            unescape_from(bytes, first_amp, out)
-        }
-    }
-}
 
 /// Internal unescape starting from a position known to have '&'.
 #[inline(always)]
@@ -273,6 +271,23 @@ mod tests {
             escape("<div class=\"foo\">Hello & goodbye</div>"),
             "&lt;div class=&quot;foo&quot;&gt;Hello &amp; goodbye&lt;/div&gt;"
         );
+    }
+
+    #[test]
+    fn test_escape_long_mixed_offsets() {
+        // Long string with special characters at the start, middle, end,
+        // and adjacent to each other, separated by long clean spans.
+        let filler = "a".repeat(100);
+        let input = format!("<{filler}&{filler}\"'{filler}>");
+        let expected = format!("&lt;{filler}&amp;{filler}&quot;&apos;{filler}&gt;");
+        assert_eq!(escape(&input), expected);
+    }
+
+    #[test]
+    fn test_escape_only_quotes() {
+        // Exercises the quote/apostrophe (memchr2) arm of find_special without
+        // any angle-bracket or ampersand hit
+        assert_eq!(escape("say \"hi\" and 'bye'"), "say &quot;hi&quot; and &apos;bye&apos;");
     }
 
     #[test]

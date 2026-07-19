@@ -9,7 +9,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Error type for XML serialization and deserialization.
 #[derive(Debug)]
 pub struct Error {
-    kind: ErrorKind,
+    kind: Box<ErrorKind>,
     position: Option<Position>,
 }
 
@@ -25,6 +25,9 @@ pub struct Position {
 }
 
 /// The kind of error that occurred.
+///
+/// Variants marked *Reserved* are intentionally part of the stable public API
+/// for downstream constructors; this crate's own parsing never emits them.
 #[derive(Debug)]
 pub enum ErrorKind {
     /// An I/O error occurred.
@@ -35,11 +38,11 @@ pub enum ErrorKind {
     Syntax(String),
     /// Invalid XML name.
     InvalidName(String),
-    /// Missing required attribute.
+    /// Missing required attribute. Reserved.
     MissingAttribute(String),
-    /// Unexpected element.
+    /// Unexpected element. Reserved.
     UnexpectedElement(String),
-    /// Unexpected attribute.
+    /// Unexpected attribute. Reserved.
     UnexpectedAttribute(String),
     /// Invalid value for type.
     InvalidValue(String),
@@ -66,7 +69,7 @@ impl Error {
     /// Creates a new error with the given kind.
     #[inline]
     pub fn new(kind: ErrorKind) -> Self {
-        Self { kind, position: None }
+        Self { kind: Box::new(kind), position: None }
     }
 
     /// Creates a new error with position information.
@@ -148,7 +151,7 @@ impl Error {
 
 impl Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.kind {
+        match &*self.kind {
             ErrorKind::Io(e) => write!(f, "I/O error: {}", e),
             ErrorKind::UnexpectedEof => write!(f, "unexpected end of input"),
             ErrorKind::Syntax(msg) => write!(f, "syntax error: {}", msg),
@@ -177,7 +180,7 @@ impl Display for Error {
 
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match &self.kind {
+        match &*self.kind {
             ErrorKind::Io(e) => Some(e),
             _ => None,
         }
