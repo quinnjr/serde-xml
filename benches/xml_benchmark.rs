@@ -135,14 +135,21 @@ fn bench_serialization(c: &mut Criterion) {
     let medium = medium_data();
     let complex = complex_data();
 
+    let simple_len = to_string(&simple).unwrap().len();
+    let medium_len = to_string(&medium).unwrap().len();
+    let complex_len = to_string(&complex).unwrap().len();
+
+    group.throughput(Throughput::Bytes(simple_len as u64));
     group.bench_function("simple", |b| {
         b.iter(|| to_string(black_box(&simple)))
     });
 
+    group.throughput(Throughput::Bytes(medium_len as u64));
     group.bench_function("medium", |b| {
         b.iter(|| to_string(black_box(&medium)))
     });
 
+    group.throughput(Throughput::Bytes(complex_len as u64));
     group.bench_function("complex", |b| {
         b.iter(|| to_string(black_box(&complex)))
     });
@@ -182,6 +189,11 @@ fn bench_roundtrip(c: &mut Criterion) {
     let medium = medium_data();
     let complex = complex_data();
 
+    let simple_len = to_string(&simple).unwrap().len();
+    let medium_len = to_string(&medium).unwrap().len();
+    let complex_len = to_string(&complex).unwrap().len();
+
+    group.throughput(Throughput::Bytes(simple_len as u64));
     group.bench_function("simple", |b| {
         b.iter(|| {
             let xml = to_string(black_box(&simple)).unwrap();
@@ -189,6 +201,7 @@ fn bench_roundtrip(c: &mut Criterion) {
         })
     });
 
+    group.throughput(Throughput::Bytes(medium_len as u64));
     group.bench_function("medium", |b| {
         b.iter(|| {
             let xml = to_string(black_box(&medium)).unwrap();
@@ -196,6 +209,7 @@ fn bench_roundtrip(c: &mut Criterion) {
         })
     });
 
+    group.throughput(Throughput::Bytes(complex_len as u64));
     group.bench_function("complex", |b| {
         b.iter(|| {
             let xml = to_string(black_box(&complex)).unwrap();
@@ -215,16 +229,43 @@ fn bench_escape(c: &mut Criterion) {
     let some_escape = "This string has <angle brackets> & ampersands.";
     let heavy_escape = "<<<<>>>> &&&&& \"\"\"\" ''''";
 
+    // ~4KB clean string: exercises the no-escape fast path at steady state.
+    let large_clean = "a".repeat(4096);
+
+    // ~4KB string with a special character every ~512 bytes at varied offsets:
+    // exercises the span-copy path between sparse escapes.
+    let large_sparse = {
+        let mut s = "a".repeat(4096);
+        for (i, ch) in ["<", ">", "&", "\"", "'", "<", ">", "&"].iter().enumerate() {
+            let offset = 256 + i * 512;
+            s.replace_range(offset..offset + 1, ch);
+        }
+        s
+    };
+
+    group.throughput(Throughput::Bytes(no_escape.len() as u64));
     group.bench_function("no_escape", |b| {
         b.iter(|| escape(black_box(no_escape)))
     });
 
+    group.throughput(Throughput::Bytes(some_escape.len() as u64));
     group.bench_function("some_escape", |b| {
         b.iter(|| escape(black_box(some_escape)))
     });
 
+    group.throughput(Throughput::Bytes(heavy_escape.len() as u64));
     group.bench_function("heavy_escape", |b| {
         b.iter(|| escape(black_box(heavy_escape)))
+    });
+
+    group.throughput(Throughput::Bytes(large_clean.len() as u64));
+    group.bench_function("large_clean_4k", |b| {
+        b.iter(|| escape(black_box(&large_clean)))
+    });
+
+    group.throughput(Throughput::Bytes(large_sparse.len() as u64));
+    group.bench_function("large_sparse_4k", |b| {
+        b.iter(|| escape(black_box(&large_sparse)))
     });
 
     group.finish();

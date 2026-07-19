@@ -2,14 +2,23 @@
 //!
 //! This module provides a fast XML writer that produces well-formed XML output.
 
-use crate::escape::escape_to;
+use crate::escape::{entity_for, find_special};
 use std::io::{self, Write};
 
 /// An XML writer that produces well-formed XML output.
+///
+/// The writer performs many small writes, so unbuffered sinks such as files
+/// or sockets should be wrapped in [`std::io::BufWriter`] to avoid a syscall
+/// per write.
+///
+/// Element and attribute names as well as comment, CDATA, and processing
+/// instruction contents are written as provided, without validation or
+/// escaping — callers must ensure names are valid XML Names and that bodies
+/// do not contain their closing delimiters (`-->`, `]]>`).
 pub struct XmlWriter<W: Write> {
     writer: W,
     /// Stack of open element names.
-    element_stack: Vec<String>,
+    element_stack: Vec<Box<str>>,
     /// Whether we're currently in an element tag (before the closing >).
     in_tag: bool,
     /// Indentation settings.
@@ -80,9 +89,13 @@ impl<W: Write> XmlWriter<W> {
     /// Writes the XML declaration.
     pub fn write_declaration(&mut self, version: &str, encoding: Option<&str>) -> io::Result<()> {
         self.close_tag_if_open()?;
-        write!(self.writer, "<?xml version=\"{}\"", version)?;
+        self.writer.write_all(b"<?xml version=\"")?;
+        self.writer.write_all(version.as_bytes())?;
+        self.writer.write_all(b"\"")?;
         if let Some(enc) = encoding {
-            write!(self.writer, " encoding=\"{}\"", enc)?;
+            self.writer.write_all(b" encoding=\"")?;
+            self.writer.write_all(enc.as_bytes())?;
+            self.writer.write_all(b"\"")?;
         }
         self.writer.write_all(b"?>")
     }
@@ -91,8 +104,9 @@ impl<W: Write> XmlWriter<W> {
     pub fn start_element(&mut self, name: &str) -> io::Result<()> {
         self.close_tag_if_open()?;
         self.write_indent()?;
-        write!(self.writer, "<{}", name)?;
-        self.element_stack.push(name.to_string());
+        self.writer.write_all(b"<")?;
+        self.writer.write_all(name.as_bytes())?;
+        self.element_stack.push(Box::from(name));
         self.in_tag = true;
         self.last_was_start = true;
         self.level += 1;
@@ -107,7 +121,9 @@ impl<W: Write> XmlWriter<W> {
                 "cannot write attribute outside of element tag",
             ));
         }
-        write!(self.writer, " {}=\"", name)?;
+        self.writer.write_all(b" ")?;
+        self.writer.write_all(name.as_bytes())?;
+        self.writer.write_all(b"=\"")?;
         self.write_escaped(value)?;
         self.writer.write_all(b"\"")
     }
@@ -125,7 +141,9 @@ impl<W: Write> XmlWriter<W> {
                 if !self.last_was_start {
                     self.write_indent()?;
                 }
-                write!(self.writer, "</{}>", name)?;
+                self.writer.write_all(b"</")?;
+                self.writer.write_all(name.as_bytes())?;
+                self.writer.write_all(b">")?;
             }
             self.last_was_start = false;
             Ok(())
@@ -148,23 +166,29 @@ impl<W: Write> XmlWriter<W> {
     /// Writes a CDATA section.
     pub fn write_cdata(&mut self, data: &str) -> io::Result<()> {
         self.close_tag_if_open()?;
-        write!(self.writer, "<![CDATA[{}]]>", data)
+        self.writer.write_all(b"<![CDATA[")?;
+        self.writer.write_all(data.as_bytes())?;
+        self.writer.write_all(b"]]>")
     }
 
     /// Writes a comment.
     pub fn write_comment(&mut self, comment: &str) -> io::Result<()> {
         self.close_tag_if_open()?;
         self.write_indent()?;
-        write!(self.writer, "<!-- {} -->", comment)
+        self.writer.write_all(b"<!-- ")?;
+        self.writer.write_all(comment.as_bytes())?;
+        self.writer.write_all(b" -->")
     }
 
     /// Writes a processing instruction.
     pub fn write_pi(&mut self, target: &str, data: Option<&str>) -> io::Result<()> {
         self.close_tag_if_open()?;
         self.write_indent()?;
-        write!(self.writer, "<?{}", target)?;
+        self.writer.write_all(b"<?")?;
+        self.writer.write_all(target.as_bytes())?;
         if let Some(d) = data {
-            write!(self.writer, " {}", d)?;
+            self.writer.write_all(b" ")?;
+            self.writer.write_all(d.as_bytes())?;
         }
         self.writer.write_all(b"?>")
     }
@@ -180,7 +204,9 @@ impl<W: Write> XmlWriter<W> {
     pub fn write_empty_element(&mut self, name: &str) -> io::Result<()> {
         self.close_tag_if_open()?;
         self.write_indent()?;
-        write!(self.writer, "<{}/>", name)?;
+        self.writer.write_all(b"<")?;
+        self.writer.write_all(name.as_bytes())?;
+        self.writer.write_all(b"/>")?;
         self.last_was_start = false;
         Ok(())
     }
@@ -207,62 +233,37 @@ impl<W: Write> XmlWriter<W> {
         Ok(())
     }
 
-    /// Writes escaped text.
+    /// Writes escaped text directly to the sink, without an intermediate buffer.
+    ///
+    /// Clean spans between special characters are written as-is; each special
+    /// character is replaced by its entity. Shares `find_special` and
+    /// `entity_for` with `crate::escape`.
     fn write_escaped(&mut self, s: &str) -> io::Result<()> {
-        let mut escaped = String::with_capacity(s.len());
-        escape_to(s, &mut escaped);
-        self.writer.write_all(escaped.as_bytes())
+        let bytes = s.as_bytes();
+        let mut start = 0;
+
+        while let Some(offset) = find_special(&bytes[start..]) {
+            let i = start + offset;
+            let entity = entity_for(bytes[i]);
+
+            // Batch write non-escaped bytes
+            if start < i {
+                self.writer.write_all(&bytes[start..i])?;
+            }
+            self.writer.write_all(entity.as_bytes())?;
+            start = i + 1;
+        }
+
+        // Write remaining
+        if start < bytes.len() {
+            self.writer.write_all(&bytes[start..])?;
+        }
+        Ok(())
     }
 
     /// Flushes the writer.
     pub fn flush(&mut self) -> io::Result<()> {
         self.writer.flush()
-    }
-}
-
-/// A string-based XML writer for convenience.
-pub struct StringXmlWriter {
-    writer: XmlWriter<Vec<u8>>,
-}
-
-impl StringXmlWriter {
-    /// Creates a new string-based XML writer.
-    pub fn new() -> Self {
-        Self {
-            writer: XmlWriter::new(Vec::new()),
-        }
-    }
-
-    /// Creates a new string-based XML writer with indentation.
-    pub fn with_indent(indent: IndentConfig) -> Self {
-        Self {
-            writer: XmlWriter::with_indent(Vec::new(), indent),
-        }
-    }
-
-    /// Consumes the writer and returns the XML string.
-    pub fn into_string(self) -> String {
-        String::from_utf8(self.writer.into_inner()).unwrap_or_default()
-    }
-}
-
-impl Default for StringXmlWriter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl std::ops::Deref for StringXmlWriter {
-    type Target = XmlWriter<Vec<u8>>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.writer
-    }
-}
-
-impl std::ops::DerefMut for StringXmlWriter {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.writer
     }
 }
 

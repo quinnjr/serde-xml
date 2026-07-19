@@ -5,7 +5,7 @@
 
 use crate::error::{Error, Position, Result};
 use crate::escape::unescape;
-use memchr::{memchr, memchr2};
+use memchr::memchr;
 use std::borrow::Cow;
 
 /// Whitespace lookup table for fast checking.
@@ -116,10 +116,8 @@ pub struct Attribute<'a> {
 pub struct XmlReader<'a> {
     input: &'a [u8],
     pos: usize,
-    line: usize,
-    col: usize,
     /// Stack of open element names for validation.
-    element_stack: Vec<String>,
+    element_stack: Vec<&'a str>,
 }
 
 impl<'a> XmlReader<'a> {
@@ -136,20 +134,17 @@ impl<'a> XmlReader<'a> {
         Self {
             input,
             pos: 0,
-            line: 1,
-            col: 1,
             element_stack: Vec::with_capacity(8), // Pre-allocate for typical nesting
         }
     }
 
     /// Returns the current position in the input.
+    ///
+    /// Line/column are computed on demand by scanning the consumed input, so
+    /// the tokenizer's hot path only has to track the byte offset.
     #[inline]
     pub fn position(&self) -> Position {
-        Position {
-            line: self.line,
-            column: self.col,
-            offset: self.pos,
-        }
+        self.position_at(self.pos)
     }
 
     /// Returns whether there are any open elements.
@@ -159,6 +154,10 @@ impl<'a> XmlReader<'a> {
     }
 
     /// Reads the next XML event.
+    ///
+    /// Text content is trimmed of leading and trailing whitespace, and
+    /// whitespace-only text nodes are skipped entirely (they never produce
+    /// a [`XmlEvent::Text`] event).
     #[inline]
     pub fn next_event(&mut self) -> Result<XmlEvent<'a>> {
         self.skip_whitespace_fast();
@@ -180,17 +179,7 @@ impl<'a> XmlReader<'a> {
     /// Fast whitespace skipping using lookup table.
     #[inline(always)]
     fn skip_whitespace_fast(&mut self) {
-        while self.pos < self.input.len() {
-            let b = self.input[self.pos];
-            if !IS_WHITESPACE[b as usize] {
-                break;
-            }
-            if b == b'\n' {
-                self.line += 1;
-                self.col = 1;
-            } else {
-                self.col += 1;
-            }
+        while self.pos < self.input.len() && IS_WHITESPACE[self.input[self.pos] as usize] {
             self.pos += 1;
         }
     }
@@ -202,19 +191,12 @@ impl<'a> XmlReader<'a> {
 
         // Fast path: find '<' using SIMD-accelerated memchr
         match memchr(b'<', &self.input[self.pos..]) {
-            Some(offset) => {
-                // Update position tracking
-                self.update_position_for_range(self.pos, self.pos + offset);
-                self.pos += offset;
-            }
-            None => {
-                self.update_position_for_range(self.pos, self.input.len());
-                self.pos = self.input.len();
-            }
+            Some(offset) => self.pos += offset,
+            None => self.pos = self.input.len(),
         }
 
         let text = std::str::from_utf8(&self.input[start..self.pos])
-            .map_err(|_| Error::new(crate::error::ErrorKind::InvalidUtf8))?;
+            .map_err(|_| Error::new(crate::error::ErrorKind::InvalidUtf8).with_position(self.position()))?;
 
         // Trim whitespace from text
         let trimmed = text.trim();
@@ -225,23 +207,34 @@ impl<'a> XmlReader<'a> {
         // Unescape XML entities
         match unescape(trimmed) {
             Ok(unescaped) => Ok(XmlEvent::Text(unescaped)),
-            Err(e) => Err(Error::invalid_escape(e.entity)),
+            Err(e) => {
+                // e.position is a byte offset into `trimmed`; map it back to
+                // an offset in the input for a precise error position.
+                let leading_ws = text.len() - text.trim_start().len();
+                let err_pos = self.position_at(start + leading_ws + e.position);
+                Err(Error::invalid_escape(e.entity).with_position(err_pos))
+            }
         }
     }
 
-    /// Updates line/column tracking for a range of bytes.
-    #[inline(always)]
-    fn update_position_for_range(&mut self, start: usize, end: usize) {
-        // Count newlines in the range
-        let slice = &self.input[start..end];
-        for &b in slice {
+    /// Computes the position at byte `offset` by scanning the input up to it.
+    ///
+    /// Lines are 1-based and advance on `\n`; columns are 1-based character
+    /// counts (UTF-8 continuation bytes do not advance the column). Only
+    /// called on error paths and explicit `position()` calls, so the O(offset)
+    /// scan is off the hot path.
+    fn position_at(&self, offset: usize) -> Position {
+        let mut line = 1;
+        let mut column = 1;
+        for &b in &self.input[..offset] {
             if b == b'\n' {
-                self.line += 1;
-                self.col = 1;
-            } else {
-                self.col += 1;
+                line += 1;
+                column = 1;
+            } else if b & 0xC0 != 0x80 {
+                column += 1;
             }
         }
+        Position { line, column, offset }
     }
 
     /// Reads a tag (element, comment, CDATA, PI, or declaration).
@@ -249,7 +242,6 @@ impl<'a> XmlReader<'a> {
     fn read_tag(&mut self) -> Result<XmlEvent<'a>> {
         debug_assert_eq!(self.input[self.pos], b'<');
         self.pos += 1;
-        self.col += 1;
 
         if self.pos >= self.input.len() {
             return Err(Error::unexpected_eof().with_position(self.position()));
@@ -278,7 +270,6 @@ impl<'a> XmlReader<'a> {
         if self.input[self.pos] == b'/' {
             // Empty element: <name/>
             self.pos += 1;
-            self.col += 1;
             self.expect_char(b'>')?;
             Ok(XmlEvent::EmptyElement {
                 name: Cow::Borrowed(name),
@@ -287,8 +278,7 @@ impl<'a> XmlReader<'a> {
         } else if self.input[self.pos] == b'>' {
             // Start element: <name>
             self.pos += 1;
-            self.col += 1;
-            self.element_stack.push(name.to_string());
+            self.element_stack.push(name);
             Ok(XmlEvent::StartElement {
                 name: Cow::Borrowed(name),
                 attributes,
@@ -303,7 +293,6 @@ impl<'a> XmlReader<'a> {
     fn read_end_element(&mut self) -> Result<XmlEvent<'a>> {
         debug_assert_eq!(self.input[self.pos], b'/');
         self.pos += 1;
-        self.col += 1;
 
         let name = self.read_name()?;
         self.skip_whitespace_fast();
@@ -314,7 +303,7 @@ impl<'a> XmlReader<'a> {
             Some(expected) if expected == name => Ok(XmlEvent::EndElement {
                 name: Cow::Borrowed(name),
             }),
-            Some(expected) => Err(Error::mismatched_tag(expected, name.to_string()).with_position(self.position())),
+            Some(expected) => Err(Error::mismatched_tag(expected, name).with_position(self.position())),
             None => Err(Error::syntax(format!("unexpected closing tag: {}", name))
                 .with_position(self.position())),
         }
@@ -324,7 +313,6 @@ impl<'a> XmlReader<'a> {
     fn read_processing_instruction(&mut self) -> Result<XmlEvent<'a>> {
         debug_assert_eq!(self.input[self.pos], b'?');
         self.pos += 1;
-        self.col += 1;
 
         let target = self.read_name()?;
 
@@ -342,13 +330,11 @@ impl<'a> XmlReader<'a> {
             if let Some(offset) = memchr(b'?', &self.input[self.pos..]) {
                 let check_pos = self.pos + offset;
                 if check_pos + 1 < self.input.len() && self.input[check_pos + 1] == b'>' {
-                    self.update_position_for_range(self.pos, check_pos);
                     self.pos = check_pos;
 
                     let data = std::str::from_utf8(&self.input[data_start..self.pos])
-                        .map_err(|_| Error::new(crate::error::ErrorKind::InvalidUtf8))?;
+                        .map_err(|_| Error::new(crate::error::ErrorKind::InvalidUtf8).with_position(self.position()))?;
                     self.pos += 2;
-                    self.col += 2;
                     return Ok(XmlEvent::ProcessingInstruction {
                         target: Cow::Borrowed(target),
                         data: if data.trim().is_empty() {
@@ -359,7 +345,6 @@ impl<'a> XmlReader<'a> {
                     });
                 }
                 // Not the end, continue searching
-                self.update_position_for_range(self.pos, check_pos + 1);
                 self.pos = check_pos + 1;
             } else {
                 break;
@@ -381,7 +366,6 @@ impl<'a> XmlReader<'a> {
             return Err(Error::syntax("expected '?>'").with_position(self.position()));
         }
         self.pos += 2;
-        self.col += 2;
 
         let mut version = None;
         let mut encoding = None;
@@ -409,7 +393,6 @@ impl<'a> XmlReader<'a> {
     fn read_special(&mut self) -> Result<XmlEvent<'a>> {
         debug_assert_eq!(self.input[self.pos], b'!');
         self.pos += 1;
-        self.col += 1;
 
         if self.pos >= self.input.len() {
             return Err(Error::unexpected_eof().with_position(self.position()));
@@ -439,7 +422,6 @@ impl<'a> XmlReader<'a> {
     /// Reads a comment using memchr for fast end detection.
     fn read_comment(&mut self) -> Result<XmlEvent<'a>> {
         self.pos += 2; // Skip --
-        self.col += 2;
         let start = self.pos;
 
         // Search for --> using memchr
@@ -450,14 +432,11 @@ impl<'a> XmlReader<'a> {
                     && self.input[check_pos + 1] == b'-'
                     && self.input[check_pos + 2] == b'>'
                 {
-                    self.update_position_for_range(self.pos, check_pos);
                     let comment = std::str::from_utf8(&self.input[start..check_pos])
-                        .map_err(|_| Error::new(crate::error::ErrorKind::InvalidUtf8))?;
+                        .map_err(|_| Error::new(crate::error::ErrorKind::InvalidUtf8).with_position(self.position()))?;
                     self.pos = check_pos + 3;
-                    self.col += 3;
                     return Ok(XmlEvent::Comment(Cow::Borrowed(comment.trim())));
                 }
-                self.update_position_for_range(self.pos, check_pos + 1);
                 self.pos = check_pos + 1;
             } else {
                 break;
@@ -470,7 +449,6 @@ impl<'a> XmlReader<'a> {
     /// Reads a CDATA section using memchr for fast end detection.
     fn read_cdata(&mut self) -> Result<XmlEvent<'a>> {
         self.pos += 7; // Skip [CDATA[
-        self.col += 7;
         let start = self.pos;
 
         // Search for ]]> using memchr
@@ -481,14 +459,11 @@ impl<'a> XmlReader<'a> {
                     && self.input[check_pos + 1] == b']'
                     && self.input[check_pos + 2] == b'>'
                 {
-                    self.update_position_for_range(self.pos, check_pos);
                     let data = std::str::from_utf8(&self.input[start..check_pos])
-                        .map_err(|_| Error::new(crate::error::ErrorKind::InvalidUtf8))?;
+                        .map_err(|_| Error::new(crate::error::ErrorKind::InvalidUtf8).with_position(self.position()))?;
                     self.pos = check_pos + 3;
-                    self.col += 3;
                     return Ok(XmlEvent::CData(Cow::Borrowed(data)));
                 }
-                self.update_position_for_range(self.pos, check_pos + 1);
                 self.pos = check_pos + 1;
             } else {
                 break;
@@ -499,27 +474,35 @@ impl<'a> XmlReader<'a> {
     }
 
     /// Skips a DOCTYPE declaration.
+    ///
+    /// Tracks nested `<`/`>` depth, ignoring angle brackets that appear
+    /// inside quoted (`"..."` or `'...'`) literals.
     fn skip_doctype(&mut self) -> Result<XmlEvent<'a>> {
         let mut depth = 1;
 
         while self.pos < self.input.len() && depth > 0 {
-            // Use memchr2 to find < or > quickly
-            if let Some(offset) = memchr2(b'<', b'>', &self.input[self.pos..]) {
-                self.update_position_for_range(self.pos, self.pos + offset);
-                self.pos += offset;
-
-                match self.input[self.pos] {
-                    b'<' => depth += 1,
-                    b'>' => depth -= 1,
-                    _ => {}
+            match self.input[self.pos] {
+                b'<' => depth += 1,
+                b'>' => depth -= 1,
+                quote @ (b'"' | b'\'') => {
+                    // Skip over the quoted literal so any '<' or '>' inside
+                    // it is not counted toward the depth.
+                    let literal_start = self.pos + 1;
+                    match memchr(quote, &self.input[literal_start..]) {
+                        Some(offset) => {
+                            self.pos = literal_start + offset;
+                            // The closing quote is consumed below.
+                        }
+                        None => {
+                            self.pos = self.input.len();
+                            break;
+                        }
+                    }
                 }
-                self.col += 1;
-                self.pos += 1;
-            } else {
-                self.update_position_for_range(self.pos, self.input.len());
-                self.pos = self.input.len();
-                break;
+                _ => {}
             }
+
+            self.pos += 1;
         }
 
         // Skip to next event
@@ -542,22 +525,21 @@ impl<'a> XmlReader<'a> {
                 .with_position(self.position()));
         }
         self.pos += 1;
-        self.col += 1;
 
         // Subsequent characters - use lookup table
         while self.pos < self.input.len() && IS_NAME_CHAR[self.input[self.pos] as usize] {
             self.pos += 1;
-            self.col += 1;
         }
 
         std::str::from_utf8(&self.input[start..self.pos])
-            .map_err(|_| Error::new(crate::error::ErrorKind::InvalidUtf8))
+            .map_err(|_| Error::new(crate::error::ErrorKind::InvalidUtf8).with_position(self.position()))
     }
 
-    /// Reads element attributes with pre-allocated vector.
+    /// Reads element attributes.
     #[inline]
     fn read_attributes(&mut self) -> Result<Vec<Attribute<'a>>> {
-        let mut attributes = Vec::with_capacity(4); // Pre-allocate for typical case
+        // Lazily allocated: attribute-less elements never touch the heap here.
+        let mut attributes = Vec::new();
 
         loop {
             self.skip_whitespace_fast();
@@ -604,7 +586,6 @@ impl<'a> XmlReader<'a> {
             return Err(Error::syntax("expected quote").with_position(self.position()));
         }
         self.pos += 1;
-        self.col += 1;
 
         let start = self.pos;
 
@@ -612,14 +593,18 @@ impl<'a> XmlReader<'a> {
         match memchr(quote, &self.input[self.pos..]) {
             Some(offset) => {
                 let value = std::str::from_utf8(&self.input[start..self.pos + offset])
-                    .map_err(|_| Error::new(crate::error::ErrorKind::InvalidUtf8))?;
-                self.pos += offset + 1;
-                self.col += offset + 1;
+                    .map_err(|_| Error::new(crate::error::ErrorKind::InvalidUtf8).with_position(self.position()))?;
+                self.pos += offset + 1; // value + closing quote
 
                 // Unescape the value
                 match unescape(value) {
                     Ok(unescaped) => Ok(unescaped),
-                    Err(e) => Err(Error::invalid_escape(e.entity)),
+                    Err(e) => {
+                        // e.position is a byte offset into `value`; map it
+                        // back to an offset in the input.
+                        let err_pos = self.position_at(start + e.position);
+                        Err(Error::invalid_escape(e.entity).with_position(err_pos))
+                    }
                 }
             }
             None => Err(Error::syntax("unterminated attribute value").with_position(self.position())),
@@ -643,7 +628,6 @@ impl<'a> XmlReader<'a> {
         }
 
         self.pos += 1;
-        self.col += 1;
         Ok(())
     }
 }
@@ -854,5 +838,80 @@ mod tests {
         assert_eq!(reader.depth(), 3);
         reader.next_event().unwrap(); // </c>
         assert_eq!(reader.depth(), 2);
+    }
+
+    #[test]
+    fn test_invalid_escape_has_position() {
+        let mut reader = XmlReader::from_str("<a>&bogus;</a>");
+        reader.next_event().unwrap(); // <a>
+
+        let err = reader.next_event().unwrap_err();
+        let pos = err.position().expect("invalid escape error should carry a position");
+        assert_eq!(pos.line, 1);
+        assert_eq!(pos.column, 4);
+        assert_eq!(pos.offset, 3);
+    }
+
+    #[test]
+    fn test_invalid_escape_in_attribute_has_position() {
+        let mut reader = XmlReader::from_str(r#"<a b="&bogus;"/>"#);
+
+        let err = reader.next_event().unwrap_err();
+        let pos = err.position().expect("invalid escape error should carry a position");
+        assert_eq!(pos.line, 1);
+        assert_eq!(pos.column, 7);
+        assert_eq!(pos.offset, 6);
+    }
+
+    #[test]
+    fn test_multiline_attribute_value_position() {
+        let mut reader = XmlReader::from_str("<root attr=\"a\nb\">\n  <child/>\n</root>");
+
+        reader.next_event().unwrap(); // <root>
+        assert_eq!(reader.position().line, 2);
+        reader.next_event().unwrap(); // <child/>
+        assert_eq!(reader.position().line, 3);
+    }
+
+    #[test]
+    fn test_multibyte_column_tracking() {
+        let mut reader = XmlReader::from_str("<a>héllo</a>");
+
+        reader.next_event().unwrap(); // <a>
+        reader.next_event().unwrap(); // text
+        // "héllo" is 5 characters (6 bytes); columns count characters
+        assert_eq!(reader.position().column, 9);
+        assert_eq!(reader.position().offset, 9);
+    }
+
+    #[test]
+    fn test_doctype_with_quoted_gt() {
+        let mut reader = XmlReader::from_str(r#"<!DOCTYPE root SYSTEM "weird>name"><root/>"#);
+
+        match reader.next_event().unwrap() {
+            XmlEvent::EmptyElement { name, .. } => assert_eq!(name, "root"),
+            other => panic!("expected EmptyElement, got {:?}", other),
+        }
+        assert!(matches!(reader.next_event().unwrap(), XmlEvent::Eof));
+    }
+
+    #[test]
+    fn test_doctype_internal_subset() {
+        let mut reader =
+            XmlReader::from_str("<!DOCTYPE root [<!ELEMENT root (#PCDATA)>]><root/>");
+
+        match reader.next_event().unwrap() {
+            XmlEvent::EmptyElement { name, .. } => assert_eq!(name, "root"),
+            other => panic!("expected EmptyElement, got {:?}", other),
+        }
+        assert!(matches!(reader.next_event().unwrap(), XmlEvent::Eof));
+    }
+
+    #[test]
+    fn test_doctype_unterminated_quote() {
+        // Unterminated quoted literal inside DOCTYPE: must terminate cleanly
+        // (no hang, no panic). The reader skips to end of input and reports Eof.
+        let mut reader = XmlReader::from_str(r#"<!DOCTYPE root SYSTEM "oops"#);
+        assert!(matches!(reader.next_event().unwrap(), XmlEvent::Eof));
     }
 }
