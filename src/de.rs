@@ -665,6 +665,14 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     where
         V: Visitor<'de>,
     {
+        // An attribute value delivered via pending_value is fully in hand:
+        // drop it without touching the event stream. Attribute values arrive
+        // with pending_wrapper unset (MapDeserializer only sets it for
+        // unconsumed child elements), so a set wrapper means the pending
+        // value is an element name whose subtree must be skipped below.
+        if !self.pending_wrapper && self.pending_value.take().is_some() {
+            return visitor.visit_unit();
+        }
         self.pending_value = None;
         self.pending_wrapper = false;
 
@@ -1126,6 +1134,32 @@ mod tests {
         assert_eq!(items.item.len(), 2);
         assert_eq!(items.item[0].name, "A");
         assert_eq!(items.item[1].name, "B");
+    }
+
+    #[test]
+    fn test_unknown_attributes_do_not_consume_siblings() {
+        // Unknown attributes (no matching `@attr` field) must be dropped
+        // without touching the event stream: the next sibling element is a
+        // real field, not the ignored attribute's value.
+        #[derive(Debug, Deserialize, PartialEq)]
+        struct Item {
+            title: String,
+        }
+
+        #[derive(Debug, Deserialize, PartialEq)]
+        struct Channel {
+            item: Vec<Item>,
+        }
+
+        #[derive(Debug, Deserialize, PartialEq)]
+        struct Rss {
+            channel: Channel,
+        }
+
+        let xml = r#"<rss version="2.0" xmlns:nyaa="https://example.test/xmlns"><channel><item><title>T</title></item></channel></rss>"#;
+        let rss: Rss = from_str(xml).unwrap();
+        assert_eq!(rss.channel.item.len(), 1);
+        assert_eq!(rss.channel.item[0].title, "T");
     }
 
     #[test]
