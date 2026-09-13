@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.1] - 2026-09-13
+
+### Fixed
+
+- Unknown attributes (no matching `@attr` field) no longer consume the next
+  sibling element: `deserialize_ignored_any` used to discard the in-hand
+  attribute value and then skip the following element as the "ignored value",
+  silently dropping subtrees (e.g. `<rss version="2.0">` lost its
+  `<channel>`). Attribute values are now dropped without touching the event
+  stream.
+
 ## [2.0.0] - 2026-07-18
 
 ### Changed
